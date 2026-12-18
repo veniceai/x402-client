@@ -147,7 +147,7 @@ Any client that lets you provide a custom `fetch` can use that to send Venice re
 
 ## Notes
 
-- Node `>=18` is required.
+- Node.js 22.24.0+, 24.24.0+, or 26.15.1+ is required.
 - `audio.speech()` returns a `Blob`.
 - `audio.transcribe()` can return JSON or text depending on `response_format`.
 - `video.generate()` polls until completion and returns the final media blob.
