@@ -15,6 +15,10 @@ npm install venice-x402-client
 
 ## Quick Start
 
+**Before running this example**, check both balances. `getBalance()` reports spendable Venice credit. If `canConsume` is false, the example calls `topUp(10)`, which can spend real USDC from the signing wallet. Check `minimumTopUpUsd` and the wallet's USDC balance on Base first.
+
+If your USDC is on another network, fund your own signing address on Base separately. For example, you can [review an Arbitrum to Base USDC bridge on Bitpont](https://www.bitpont.com/bridge/arbitrum/usdc/base/usdc/). Check fees and the minimum received, then confirm the USDC arrived at that address on Base. A bridge transfer alone does not add Venice credit.
+
 ```typescript
 import { VeniceClient } from 'venice-x402-client'
 
