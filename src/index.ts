@@ -510,6 +510,7 @@ export class VeniceClient {
    * Create a streaming chat completion.
    * Returns an async iterator of delta content.
    * Handles 429 retries and 402 auto top-up on the initial request.
+   * Throws STREAM_ERROR if Venice reports a failure after the stream has started.
    *
    * @example
    * ```typescript
@@ -525,36 +526,9 @@ export class VeniceClient {
       body: JSON.stringify({ ...params, stream: true }),
     })
 
-    const reader = response.body?.getReader()
-    if (!reader) {
-      throw new VeniceError('STREAM_ERROR', 'No response body')
-    }
-
-    const decoder = new TextDecoder()
-    let buffer = ''
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          if (!line.startsWith('data: ') || line.includes('[DONE]')) continue
-          try {
-            const json = JSON.parse(line.slice(6))
-            const content = json.choices?.[0]?.delta?.content
-            if (content) yield content
-          } catch {
-            // skip malformed SSE lines
-          }
-        }
-      }
-    } finally {
-      reader.releaseLock()
+    for await (const { json } of readStream(response)) {
+      const content = json.choices?.[0]?.delta?.content
+      if (content) yield content
     }
   }
 
@@ -735,7 +709,10 @@ class ResponsesAPI {
     })
   }
 
-  /** Stream a Responses API response */
+  /**
+   * Stream a Responses API response.
+   * Throws STREAM_ERROR if Venice reports a failure after the stream has started.
+   */
   async *stream(params: Omit<ResponsesParams, 'stream'>): AsyncGenerator<string, void, unknown> {
     const response = await this.client.requestRaw('/api/v1/responses', {
       method: 'POST',
@@ -743,63 +720,23 @@ class ResponsesAPI {
       body: JSON.stringify({ ...params, stream: true }),
     })
 
-    const reader = response.body?.getReader()
-    if (!reader) {
-      throw new VeniceError('STREAM_ERROR', 'No response body')
-    }
+    for await (const { event, json } of readStream(response)) {
+      if (event === 'response.output_text.delta' && typeof json.delta === 'string') {
+        yield json.delta
+        continue
+      }
 
-    const decoder = new TextDecoder()
-    let buffer = ''
-    let currentEvent: string | null = null
-
-    try {
-      while (true) {
-        const { done, value } = await reader.read()
-        if (done) break
-
-        buffer += decoder.decode(value, { stream: true })
-        const lines = buffer.split('\n')
-        buffer = lines.pop() || ''
-
-        for (const line of lines) {
-          const trimmed = line.trim()
-          if (trimmed.length === 0) {
-            currentEvent = null
-            continue
-          }
-
-          if (trimmed.startsWith('event: ')) {
-            currentEvent = trimmed.slice(7).trim()
-            continue
-          }
-
-          if (!trimmed.startsWith('data: ') || trimmed.includes('[DONE]')) continue
-          try {
-            const json = JSON.parse(trimmed.slice(6)) as Record<string, unknown>
-
-            if (currentEvent === 'response.output_text.delta' && typeof json.delta === 'string') {
-              yield json.delta
-              continue
+      // Fallback for any future payloads that include a materialized output array.
+      const output = Array.isArray(json.output) ? json.output : []
+      for (const item of output) {
+        if (isRecord(item) && item.type === 'message' && Array.isArray(item.content)) {
+          for (const content of item.content) {
+            if (isRecord(content) && typeof content.text === 'string') {
+              yield content.text
             }
-
-            // Fallback for any future payloads that include a materialized output array.
-            const output = Array.isArray(json.output) ? json.output : []
-            for (const item of output) {
-              if (isRecord(item) && item.type === 'message' && Array.isArray(item.content)) {
-                for (const content of item.content) {
-                  if (isRecord(content) && typeof content.text === 'string') {
-                    yield content.text
-                  }
-                }
-              }
-            }
-          } catch {
-            // skip malformed SSE lines
           }
         }
       }
-    } finally {
-      reader.releaseLock()
     }
   }
 }
@@ -1119,6 +1056,76 @@ async function parseJsonOrBlob<T>(response: Response): Promise<T | Blob> {
   }
 
   return response.blob()
+}
+
+/**
+ * Read a server-sent event stream and yield the JSON object on each data line.
+ * Cancels the response body when the caller stops early or an error is reported.
+ */
+async function* readStream(response: Response): AsyncGenerator<{ event: string | null; json: Record<string, any> }> {
+  const reader = response.body?.getReader()
+  if (!reader) {
+    throw new VeniceError('STREAM_ERROR', 'No response body')
+  }
+
+  const decoder = new TextDecoder()
+  let buffer = ''
+  let event: string | null = null
+  let finished = false
+
+  try {
+    while (!finished) {
+      const { done, value } = await reader.read()
+      finished = done
+
+      // The last line may arrive without a newline, so end it here.
+      buffer += done ? `${decoder.decode()}\n` : decoder.decode(value, { stream: true })
+      const lines = buffer.split('\n')
+      buffer = lines.pop() || ''
+
+      for (const line of lines) {
+        const trimmed = line.trim()
+        if (trimmed.length === 0) {
+          event = null
+          continue
+        }
+
+        if (trimmed.startsWith('event:')) {
+          event = trimmed.slice(6).trim()
+          continue
+        }
+
+        if (!trimmed.startsWith('data:')) continue
+        const data = trimmed.slice(5).trim()
+        if (data === '[DONE]') continue
+
+        let json: unknown
+        try {
+          json = JSON.parse(data)
+        } catch {
+          continue // skip malformed SSE lines
+        }
+        if (!isRecord(json)) continue
+
+        if (json.error || event === 'error' || event === 'response.failed') {
+          throw createStreamError(json)
+        }
+        yield { event, json }
+      }
+    }
+  } finally {
+    // Does nothing if the body was read to the end.
+    reader.cancel().catch(() => {})
+    reader.releaseLock()
+  }
+}
+
+/** The error is in `error`, in `response.error` (response.failed) or in the payload itself (error event). */
+function createStreamError(json: Record<string, unknown>): VeniceError {
+  const error = json.error || (isRecord(json.response) && json.response.error) || json
+  const details = isRecord(error) ? error : { message: error }
+  const message = typeof details.message === 'string' ? details.message : 'Stream failed'
+  return new VeniceError('STREAM_ERROR', message, details)
 }
 
 function isRecord(value: unknown): value is Record<string, unknown> {
