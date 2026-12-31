@@ -396,6 +396,7 @@ export class VeniceClient {
   private readonly autoTopUp?: VeniceClientOptions['autoTopUp']
   private readonly timeoutMs: number
   private _balance: number = 0
+  private pendingAutoTopUp?: Promise<void>
 
   constructor(privateKey: string, options: VeniceClientOptions = {}) {
     this.apiUrl = options.apiUrl || DEFAULT_API_URL
@@ -421,9 +422,9 @@ export class VeniceClient {
 
   /**
    * Low-level authenticated request returning the raw Response.
-   * Handles 429 retries and 402 auto top-up.
+   * Handles 429 retries and 402 auto top-up, at most one top-up per request.
    */
-  async requestRaw(path: string, options: RequestInit = {}, retryCount = 0): Promise<Response> {
+  async requestRaw(path: string, options: RequestInit = {}, retryCount = 0, allowTopUp = true): Promise<Response> {
     const url = `${this.apiUrl}${path}`
 
     const controller = new AbortController()
@@ -449,13 +450,13 @@ export class VeniceClient {
     if (response.status === 429 && retryCount < MAX_RETRIES) {
       const delay = RETRY_DELAY_MS * Math.pow(2, retryCount)
       await new Promise(resolve => setTimeout(resolve, delay))
-      return this.requestRaw(path, options, retryCount + 1)
+      return this.requestRaw(path, options, retryCount + 1, allowTopUp)
     }
 
     if (response.status === 402) {
-      if (this.autoTopUp?.enabled) {
-        await this.topUp(this.autoTopUp.amount || 10)
-        return this.requestRaw(path, options)
+      if (allowTopUp && this.autoTopUp?.enabled) {
+        await this.runAutoTopUp(this.autoTopUp.amount || 10)
+        return this.requestRaw(path, options, 0, false)
       }
 
       const data = await this.safeJson(response)
@@ -574,7 +575,7 @@ export class VeniceClient {
     minimumTopUpUsd: number
     suggestedTopUpUsd: number
   }> {
-    const response = await this.requestRaw(`/api/v1/x402/balance/${this.address}`)
+    const response = await this.requestRaw(`/api/v1/x402/balance/${this.address}`, {}, 0, false)
     const data = await response.json()
     this._balance = data.data.balanceUsd
     return data.data
@@ -586,7 +587,7 @@ export class VeniceClient {
     if (options.limit !== undefined) query.set('limit', String(options.limit))
     if (options.offset !== undefined) query.set('offset', String(options.offset))
     const suffix = query.size > 0 ? `?${query.toString()}` : ''
-    const response = await this.requestRaw(`/api/v1/x402/transactions/${this.address}${suffix}`)
+    const response = await this.requestRaw(`/api/v1/x402/transactions/${this.address}${suffix}`, {}, 0, false)
     const data = await response.json()
     return data.data
   }
@@ -638,6 +639,14 @@ export class VeniceClient {
 
     const result = await payResponse.json()
     this._balance = result.data?.newBalance ?? this._balance + amountUsd
+  }
+
+  /** Requests that hit a 402 while a top-up is in progress wait for it instead of paying again. */
+  private runAutoTopUp(amountUsd: number): Promise<void> {
+    this.pendingAutoTopUp ??= this.topUp(amountUsd).finally(() => {
+      this.pendingAutoTopUp = undefined
+    })
+    return this.pendingAutoTopUp
   }
 
   private updateBalance(response: Response): void {
