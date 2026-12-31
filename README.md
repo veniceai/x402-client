@@ -72,6 +72,8 @@ const chat = await venice.chat({
 })
 ```
 
+Each request tops up at most once, and requests waiting at the same time share one top-up. If Venice still returns `402` afterwards, the request throws `INSUFFICIENT_BALANCE`. `getBalance()` and `getTransactions()` never top up.
+
 ## API Base URL
 
 The client defaults to `https://api.venice.ai`, but you can point it at another Venice-compatible deployment:
